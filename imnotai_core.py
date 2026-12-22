@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import difflib
+import html
 import json
 import re
 from collections import Counter
@@ -74,6 +75,8 @@ def list_text_models(api_key: str) -> list[str]:
 MODE_LINE = "line"    # 줄바꿈이 있는 곳마다 단락 (Word·웹·ChatGPT 붙여넣기)
 MODE_BLANK = "blank"  # 빈 줄이 있는 곳만 단락 (줄 중간에서 꺾인 PDF 텍스트 등)
 
+MODE_AUTO = "auto"    # 글 모양을 보고 위 둘 중 하나를 고름
+
 _SPLIT_LINE = re.compile(r"(\n+)")
 _SPLIT_BLANK = re.compile(r"(\n[ \t]*\n\s*)")
 
@@ -119,6 +122,36 @@ def parse_document(text: str, mode: str = MODE_LINE) -> ParsedDocument:
             lead, trail = raw, ""
         contents.append(Segment(lead=lead, core=core, trail=trail))
     return ParsedDocument(contents=contents, separators=separators)
+
+
+def detect_mode(text: str) -> str:
+    """줄 중간에서 꺾인 글(PDF 복사 등)이면 MODE_BLANK, 그 외에는 MODE_LINE.
+
+    바로 다음 줄에 내용이 이어지는 긴 줄의 절반 이상이 문장 부호 없이 끝나면 꺾인 글로 봅니다.
+    """
+    lines = [line.strip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    wrapped = [a for a, b in zip(lines, lines[1:]) if len(a) >= 20 and b]
+    if len(wrapped) < 2:
+        return MODE_LINE
+    unfinished = sum(1 for a in wrapped if not a.endswith((".", "!", "?", ":", "\"", "”", ")")))
+    return MODE_BLANK if unfinished * 2 > len(wrapped) else MODE_LINE
+
+
+def diff_html(original: str, rewritten: str) -> str:
+    """어절 단위 비교. 삭제는 <del>, 추가는 <ins>로 표시합니다 (본문은 모두 이스케이프)."""
+    a = re.split(r"(\s+)", original.replace("\r\n", "\n").replace("\r", "\n"))
+    b = re.split(r"(\s+)", rewritten)
+    out = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        old, new = html.escape("".join(a[i1:i2])), html.escape("".join(b[j1:j2]))
+        if op == "equal":
+            out.append(old)
+            continue
+        if old:
+            out.append(f"<del>{old}</del>")
+        if new:
+            out.append(f"<ins>{new}</ins>")
+    return "".join(out)
 
 
 def make_batches(texts: list[str], max_chars: int = 3000, max_items: int = 30) -> list[list[int]]:

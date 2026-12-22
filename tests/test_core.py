@@ -224,3 +224,19 @@ def test_explain_error_messages():
     assert "API 키" in core.explain_error(errors.APIError(403, {}))
     assert "한도" in core.explain_error(errors.APIError(429, {}))
     assert "작동 중 오류" in core.explain_error(RuntimeError("x"))
+
+
+# ---------------------------------------------------------------- 자동 단락 판별 / 비교 표시
+
+def test_detect_mode():
+    wrapped = "기술의 발전은 우리의 삶을 여러 방면에서 크게\n바꾸어 놓았으며 앞으로도 그러한 흐름은 계속\n이어질 것으로 보인다."
+    assert core.detect_mode(wrapped) == core.MODE_BLANK
+    lines = "기술의 발전은 우리의 삶을 크게 바꾸어 놓았다.\n앞으로도 이러한 흐름은 계속 이어질 것이다.\n우리는 대비해야 한다."
+    assert core.detect_mode(lines) == core.MODE_LINE
+    assert core.detect_mode("- 하나\n- 둘\n- 셋") == core.MODE_LINE
+
+
+def test_diff_html_marks_changes_and_escapes():
+    out = core.diff_html("<b> 기술을 통해", "<b> 기술로")
+    assert "<del>" in out and "<ins>" in out
+    assert "&lt;b&gt;" in out and "<b>" not in out

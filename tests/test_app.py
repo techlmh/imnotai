@@ -106,7 +106,23 @@ def test_server_side_key_from_env_needs_no_typing(monkeypatch):
     calls = []
     monkeypatch.setattr(core.genai, "Client", fake_client_factory(calls))
     at = AppTest.from_file(str(ROOT / "imnotaiapp.py"), default_timeout=30).run()
-    assert at.sidebar.selectbox[0].options[0] == "gemini-3.8-flash"  # 키 입력 없이 모델 목록 조회됨
+    assert widget(at, "사용할 Gemini 모델").options[0] == "gemini-3.8-flash"  # 키 입력 없이 모델 목록 조회됨
     at.text_area[0].set_value("기술을 통해 발전한다.")
     at.main.button[0].click().run()
     assert not at.error and at.code[0].value == "기술을 활용해 발전한다."
+
+
+def test_example_and_clear_buttons(app):
+    click = lambda label: next(b for b in app.main.button if b.label == label).click().run()
+    click("예시 넣기")
+    assert "사료되어집니다" in app.text_area[0].value
+    click("지우기")
+    assert app.text_area[0].value == ""
+
+
+def test_stale_result_is_flagged(app):
+    app.sidebar.text_input[0].set_value("test-key").run()
+    app.text_area[0].set_value("기술을 통해 발전한다.")
+    app.main.button[0].click().run()
+    app.text_area[0].set_value("다른 글이다.").run()
+    assert any("바뀌었습니다" in i.value for i in app.info)

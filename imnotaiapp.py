@@ -5,8 +5,11 @@ import streamlit as st
 
 from imnotai_core import (
     FALLBACK_MODELS,
+    MODE_AUTO,
     MODE_BLANK,
     MODE_LINE,
+    detect_mode,
+    diff_html,
     explain_error,
     list_text_models,
     rewrite_document,
@@ -46,88 +49,129 @@ def cached_models(api_key: str) -> list[str]:
     return list_text_models(api_key)
 
 
+EXAMPLE_TEXT = (
+    "기술의 발전을 통해 우리는 삶을 편리하게 만들 수 있을 것입니다. "
+    "첫째로 업무 생산성이 향상되어지며, 둘째로 의사소통에 있어서 어색함이 줄어듭니다. "
+    "결론적으로 이는 매우 중대한 변화라 사료되어집니다."
+)
+
+PARAGRAPH_MODES = {
+    "자동 (권장)": MODE_AUTO,
+    "줄바꿈마다 단락": MODE_LINE,
+    "빈 줄마다 단락": MODE_BLANK,
+}
+
+
+def set_source(text: str) -> None:
+    st.session_state["source"] = text
+    if not text:
+        st.session_state.pop("result", None)
+        st.session_state.pop("error", None)
+
+
+def load_file() -> None:
+    uploaded = st.session_state.get("upload")
+    if uploaded is None:
+        return
+    data = uploaded.getvalue()
+    for encoding in ("utf-8-sig", "cp949"):  # 윈도우 메모장의 옛 한글 인코딩까지
+        try:
+            set_source(data.decode(encoding))
+            return
+        except UnicodeDecodeError:
+            pass
+    st.toast("파일 인코딩을 읽을 수 없습니다. UTF-8로 저장해 주세요.")
+
+
 # ---------------------------------------------------------------------------
 # 사이드바
 # ---------------------------------------------------------------------------
 
 with st.sidebar:
-    st.header("⚙️ 설정 및 API Key")
+    st.header("⚙️ 설정")
 
     default_key = server_api_key()
     typed_key = st.text_input(
         "Google Gemini API Key",
         type="password",
         placeholder="서버에 설정된 키 사용 중" if default_key else "",
-        help="Google AI Studio에서 발급받은 API Key. 비워 두면 서버에 설정된 키(있을 때)를 씁니다.",
+        help="비워 두면 서버에 설정된 키(있을 때)를 씁니다.",
     )
     api_key = typed_key or default_key
+    if not default_key:
+        st.markdown("[API Key 발급받기](https://aistudio.google.com/apikey)")
 
-    # 모델 목록은 API에서 직접 가져옵니다 (모델이 출시/종료돼도 코드 수정 불필요).
-    models = FALLBACK_MODELS
-    if api_key:
-        try:
-            with st.spinner("사용 가능한 모델을 확인하는 중..."):
-                models = cached_models(api_key) or FALLBACK_MODELS
-        except Exception as e:
-            st.warning(f"모델 목록을 불러오지 못해 기본 후보를 보여줍니다. ({explain_error(e)})")
-    else:
-        st.caption("API Key를 입력하면 사용 가능한 모델 목록이 표시됩니다.")
-
-    model_option = st.selectbox(
-        "사용할 Gemini 모델",
-        models,
-        index=0,
-        help="이 API Key로 실제 사용 가능한 모델입니다. 안정 버전 > 프리뷰, Flash > Flash-Lite 순으로 정렬됩니다.",
-    )
-    custom_model = st.text_input(
-        "모델 ID 직접 입력 (선택)",
-        placeholder="예: gemini-flash-latest",
-        help="목록에 아직 없는 신규 모델을 쓰고 싶을 때만 입력하세요. 입력하면 위 선택보다 우선합니다.",
-    ).strip().removeprefix("models/")
-    model_to_use = custom_model or model_option
-
-    if st.button("모델 목록 새로고침"):
-        cached_models.clear()
-        st.rerun()
-
-    st.markdown("---")
-    rewrite_intensity = st.slider(
-        "최대 변경 비율 제한", min_value=10, max_value=50, value=30, step=5, format="%d%%"
-    )
     target_tone = st.selectbox(
-        "타겟 어조 및 장르",
+        "어조 및 장르",
         ["원본 장르 유지", "비즈니스/공식 보고서 톤", "부드러운 대화체", "에세이/칼럼 톤"],
     )
-
-    paragraph_mode_label = st.radio(
-        "단락 구분 방식",
-        ["줄바꿈마다 단락 (Word·웹·ChatGPT 붙여넣기)", "빈 줄마다 단락 (줄 중간에서 꺾인 텍스트)"],
-        help=(
-            "원문의 줄바꿈은 결과에도 그대로 유지됩니다. 문서가 한 줄씩 단락이면 첫 번째를, "
-            "PDF 복사처럼 문장 중간에서 줄이 꺾여 있고 단락 사이만 빈 줄이면 두 번째를 고르세요."
-        ),
+    rewrite_intensity = st.slider(
+        "최대 변경 비율", min_value=10, max_value=50, value=30, step=5, format="%d%%",
+        help="낮을수록 원문에 가깝게, 높을수록 많이 다듬습니다.",
     )
-    paragraph_mode = MODE_LINE if paragraph_mode_label.startswith("줄바꿈") else MODE_BLANK
+
+    with st.expander("고급 설정"):
+        # 모델 목록은 API에서 직접 가져옵니다 (모델이 출시/종료돼도 코드 수정 불필요).
+        models = FALLBACK_MODELS
+        if api_key:
+            try:
+                with st.spinner("사용 가능한 모델을 확인하는 중..."):
+                    models = cached_models(api_key) or FALLBACK_MODELS
+            except Exception as e:
+                st.warning(f"모델 목록을 불러오지 못해 기본 후보를 보여줍니다. ({explain_error(e)})")
+
+        model_option = st.selectbox(
+            "사용할 Gemini 모델", models, index=0,
+            help="안정 버전 > 프리뷰, Flash > Flash-Lite 순으로 정렬됩니다.",
+        )
+        custom_model = st.text_input(
+            "모델 ID 직접 입력 (선택)",
+            placeholder="예: gemini-flash-latest",
+            help="입력하면 위 선택보다 우선합니다.",
+        ).strip().removeprefix("models/")
+        model_to_use = custom_model or model_option
+
+        if st.button("모델 목록 새로고침"):
+            cached_models.clear()
+            st.rerun()
+
+        paragraph_mode = PARAGRAPH_MODES[st.radio(
+            "단락 구분 방식",
+            list(PARAGRAPH_MODES),
+            help="자동은 PDF처럼 문장 중간에서 줄이 꺾인 글인지 판별합니다. 결과가 어색하면 직접 고르세요.",
+        )]
 
 
 # ---------------------------------------------------------------------------
 # 메인 화면: 좌(원본) / 우(결과)
 # ---------------------------------------------------------------------------
 
+if not api_key:
+    st.info(
+        "처음이신가요? 왼쪽 사이드바(모바일은 왼쪽 위 » 버튼)에 Gemini API Key를 입력하세요. "
+        "[API Key 발급받기](https://aistudio.google.com/apikey)"
+    )
+
 col1, col2 = st.columns(2)
 
 with col1:
     st.subheader("원본 텍스트")
     input_text = st.text_area(
-        "AI가 생성하여 다소 어색함이 느껴지는 텍스트를 입력해 주세요.",
+        "어색하게 느껴지는 글을 붙여 넣으세요.",
+        key="source",
         height=400,
-        placeholder=(
-            "예시: 기술의 발전을 통해 우리는 삶을 편리하게 만들 수 있을 것입니다. "
-            "첫째로 업무 생산성이 향상되어지며, 둘째로 의사소통에 있어서 어색함이 줄어듭니다. "
-            "결론적으로 이는 매우 중대한 변화라 사료되어집니다."
-        ),
+        placeholder=f"예시: {EXAMPLE_TEXT}",
     )
-    run = st.button("AI 티 제거하기", type="primary")
+    st.caption(f"{len(input_text):,}자 (공백 포함) · 글자 수는 입력창 밖을 누르면 갱신됩니다.")
+
+    b1, b2, b3 = st.columns([2, 1, 1])
+    run = b1.button("AI 티 제거하기", type="primary", width="stretch")
+    b2.button("예시 넣기", on_click=set_source, args=(EXAMPLE_TEXT,), width="stretch")
+    b3.button("지우기", on_click=set_source, args=("",), width="stretch")
+
+    st.file_uploader("또는 파일 불러오기 (.txt, .md)", type=["txt", "md"], key="upload", on_change=load_file)
+
+settings = (input_text, model_to_use, rewrite_intensity, target_tone, paragraph_mode)
 
 if run:
     if not api_key:
@@ -135,7 +179,7 @@ if run:
     elif not input_text.strip():
         st.warning("변환할 텍스트를 입력해 주세요.")
     else:
-        progress = st.progress(0.0, text="한국어 고유의 흐름으로 문체 다듬는 중...")
+        progress = st.progress(0.0, text="문체 다듬는 중...")
 
         def on_progress(done: int, total: int) -> None:
             progress.progress(done / max(total, 1), text=f"문체 다듬는 중... ({done}/{total})")
@@ -147,9 +191,10 @@ if run:
                 input_text,
                 max_change=rewrite_intensity,
                 tone=target_tone,
-                mode=paragraph_mode,
+                mode=detect_mode(input_text) if paragraph_mode == MODE_AUTO else paragraph_mode,
                 on_progress=on_progress,
             )
+            st.session_state["made_from"] = settings
             st.session_state.pop("error", None)
         except Exception as e:
             st.session_state.pop("result", None)
@@ -168,39 +213,53 @@ with col2:
     elif result is None:
         st.info("왼쪽에 텍스트를 넣고 [AI 티 제거하기]를 누르면 여기에 결과가 나타납니다.")
     else:
-        st.success("자연스러운 교정이 완료되었습니다!")
-        st.markdown("### ✨ 다듬어진 텍스트")
-        # st.code는 마크다운으로 해석하지 않아 줄바꿈·특수문자(~, $, * 등)가 원문 그대로 보이고,
-        # 우측 상단에 복사 버튼도 제공됩니다.
-        st.code(result.text, language=None, wrap_lines=True, height=400)
-        st.download_button(
-            "결과 .txt로 저장",
-            data=result.text,
-            file_name="humanized.txt",
-            mime="text/plain; charset=utf-8",
-        )
-
-        st.markdown("---")
-        over_limit = result.change_rate > result.max_change
-        st.metric(
-            label="실제 변경률 (원문과 직접 비교)",
-            value=f"{result.change_rate}%",
-            delta=f"상한 {result.max_change}% 대비 {result.change_rate - result.max_change:+.1f}%p",
-            delta_color="inverse",
-        )
-        if over_limit:
-            st.warning("전체 변경률이 설정한 상한을 넘었습니다. 상한을 높이거나 결과를 직접 확인해 주세요.")
-        st.caption(f"사용 모델: {result.model} · 단락 {len(result.paragraphs)}개 처리")
+        source_text = st.session_state["made_from"][0]
+        if st.session_state["made_from"] != settings:
+            st.info("입력이나 설정이 바뀌었습니다. 반영하려면 [AI 티 제거하기]를 다시 누르세요.")
 
         for w in result.warnings:
             st.warning(w)
 
-        if result.patterns:
-            st.markdown("### 🔍 감지된 패턴 및 수정 사항")
-            st.dataframe(
-                [
-                    {"수정 전": p["pattern"], "수정 후": p["replacement"], "사유": p["reason"]}
-                    for p in result.patterns
-                ],
-                hide_index=True,
+        tab_text, tab_diff, tab_list = st.tabs(["결과", "바뀐 곳 비교", f"수정 내역 ({len(result.patterns)})"])
+
+        with tab_text:
+            # st.code는 마크다운으로 해석하지 않아 줄바꿈·특수문자가 그대로 보이고, 복사 버튼도 제공됩니다.
+            st.code(result.text, language=None, wrap_lines=True, height=400)
+            st.caption("오른쪽 위 아이콘을 누르면 복사됩니다.")
+            st.download_button(
+                "결과 .txt로 저장",
+                data=result.text,
+                file_name="humanized.txt",
+                mime="text/plain; charset=utf-8",
             )
+
+        with tab_diff:
+            st.caption("빨간 취소선은 원문, 초록 밑줄은 고친 표현입니다.")
+            st.html(
+                "<style>.diff{white-space:pre-wrap;line-height:1.9;max-height:400px;overflow:auto}"
+                ".diff del{background:#ffd9d6;color:#8a1c13}"
+                ".diff ins{background:#d4f4dd;color:#14532d;margin-left:2px}</style>"
+                f'<div class="diff">{diff_html(source_text, result.text)}</div>'
+            )
+
+        with tab_list:
+            if result.patterns:
+                st.dataframe(
+                    [
+                        {"수정 전": p["pattern"], "수정 후": p["replacement"], "사유": p["reason"]}
+                        for p in result.patterns
+                    ],
+                    hide_index=True,
+                )
+            else:
+                st.write("보고된 수정 내역이 없습니다.")
+
+        st.metric(
+            label="실제 변경률 (원문과 직접 비교)",
+            value=f"{result.change_rate}%",
+            delta=f"{result.change_rate - result.max_change:+.1f}%p (상한 {result.max_change}%)",
+            delta_color="inverse",
+        )
+        if result.change_rate > result.max_change:
+            st.warning("전체 변경률이 설정한 상한을 넘었습니다. 상한을 높이거나 결과를 직접 확인해 주세요.")
+        st.caption(f"사용 모델: {result.model} · 단락 {len(result.paragraphs)}개 처리")
