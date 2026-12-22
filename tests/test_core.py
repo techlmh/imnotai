@@ -240,3 +240,36 @@ def test_diff_html_marks_changes_and_escapes():
     out = core.diff_html("<b> 기술을 통해", "<b> 기술로")
     assert "<del>" in out and "<ins>" in out
     assert "&lt;b&gt;" in out and "<b>" not in out
+
+
+# ---------------------------------------------------------------- 재시도 / 예비 모델
+
+def _server_error(code=503):
+    return errors.APIError(code, {"error": {"message": "overloaded"}})
+
+
+def test_transient_error_is_retried(monkeypatch):
+    monkeypatch.setattr(core.time, "sleep", lambda s: None)
+    result, client = run(monkeypatch, "가\n나", lambda ps, n: _server_error() if n == 1 else ps)
+    assert result.text == "가\n나" and len(client.calls) == 2
+
+
+def test_falls_back_to_lighter_model(monkeypatch):
+    monkeypatch.setattr(core.time, "sleep", lambda s: None)
+    result, client = run(
+        monkeypatch, "가", lambda ps, n: _server_error() if n <= 3 else ps, fallback_model="lite"
+    )
+    assert result.model == "lite" and len(client.calls) == 4
+    assert any("lite" in w for w in result.warnings)
+
+
+def test_batches_keep_order_when_parallel(monkeypatch):
+    text = "\n".join(f"{i}번" for i in range(20))
+    result, client = run(monkeypatch, text, lambda ps, n: ps, max_chars=6)
+    assert result.text == text and len(client.calls) > 3
+
+
+def test_thinking_is_reduced():
+    assert core.thinking_config("gemini-3.8-flash").thinking_level.value.lower() == "low"
+    assert core.thinking_config("gemini-2.5-flash").thinking_budget == 0
+    assert core.thinking_config("gemini-flash-latest") is None

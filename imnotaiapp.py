@@ -1,4 +1,5 @@
 import os
+import time
 from pathlib import Path
 
 import streamlit as st
@@ -110,6 +111,8 @@ with st.sidebar:
         help="낮을수록 원문에 가깝게, 높을수록 많이 다듬습니다.",
     )
 
+    fast = st.toggle("빠른 처리", value=True, help="모델의 '생각' 단계를 줄여 빠르게 응답합니다. 끄면 더 느리지만 꼼꼼합니다.")
+
     with st.expander("고급 설정"):
         # 모델 목록은 API에서 직접 가져옵니다 (모델이 출시/종료돼도 코드 수정 불필요).
         models = FALLBACK_MODELS
@@ -171,7 +174,7 @@ with col1:
 
     st.file_uploader("또는 파일 불러오기 (.txt, .md)", type=["txt", "md"], key="upload", on_change=load_file)
 
-settings = (input_text, model_to_use, rewrite_intensity, target_tone, paragraph_mode)
+settings = (input_text, model_to_use, rewrite_intensity, target_tone, paragraph_mode, fast)
 
 if run:
     if not api_key:
@@ -184,6 +187,7 @@ if run:
         def on_progress(done: int, total: int) -> None:
             progress.progress(done / max(total, 1), text=f"문체 다듬는 중... ({done}/{total})")
 
+        started = time.monotonic()
         try:
             st.session_state["result"] = rewrite_document(
                 api_key,
@@ -193,8 +197,11 @@ if run:
                 tone=target_tone,
                 mode=detect_mode(input_text) if paragraph_mode == MODE_AUTO else paragraph_mode,
                 on_progress=on_progress,
+                fast=fast,
+                fallback_model=next((m for m in models if "flash-lite" in m and m != model_to_use), None),
             )
             st.session_state["made_from"] = settings
+            st.session_state["seconds"] = time.monotonic() - started
             st.session_state.pop("error", None)
         except Exception as e:
             st.session_state.pop("result", None)
@@ -262,4 +269,4 @@ with col2:
         )
         if result.change_rate > result.max_change:
             st.warning("전체 변경률이 설정한 상한을 넘었습니다. 상한을 높이거나 결과를 직접 확인해 주세요.")
-        st.caption(f"사용 모델: {result.model} · 단락 {len(result.paragraphs)}개 처리")
+        st.caption(f"사용 모델: {result.model} · 단락 {len(result.paragraphs)}개 처리 · {st.session_state['seconds']:.1f}초")

@@ -12,7 +12,9 @@ import difflib
 import html
 import json
 import re
+import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -240,23 +242,92 @@ class FormatError(ValueError):
     """모델 응답이 약속된 형식(개수/JSON/잘림)을 지키지 않았을 때."""
 
 
-def _call_once(client, model, system_instruction, tone, paragraphs) -> BatchResult:
+REQUEST_TIMEOUT_MS = 60_000
+RETRY_WAITS = (2, 5)          # 일시 오류 때 다시 시도하기 전 대기(초)
+PARALLEL = 3                  # 동시에 보내는 묶음 수
+
+
+def thinking_config(model: str):
+    """'생각' 단계를 줄여 응답을 빠르게 합니다. 알 수 없는 모델(별칭 등)은 기본값을 씁니다."""
+    m = _VERSIONED.match(model)
+    if not m:
+        return None
+    major = int(m.group(1).split(".")[0])
+    if major >= 3:
+        return types.ThinkingConfig(thinking_level="low")
+    if m.group(1) == "2.5" and m.group(2).startswith("flash"):
+        return types.ThinkingConfig(thinking_budget=0)
+    return None
+
+
+def _is_network_error(e: Exception, names=("TimeoutException", "TransportError")) -> bool:
+    """SDK 버전마다 HTTP 라이브러리(httpx/httpx2)가 달라 클래스 이름으로 판별합니다."""
+    return any(c.__name__ in names for c in type(e).__mro__)
+
+
+def _is_transient(e: Exception) -> bool:
+    if isinstance(e, errors.APIError):
+        return getattr(e, "code", None) in (429, 500, 502, 503, 504)
+    return _is_network_error(e)
+
+
+class Caller:
+    """재시도와 예비 모델 전환을 맡습니다. 한 문서를 처리하는 동안 공유합니다."""
+
+    def __init__(self, client, model, fallback_model=None, fast=True):
+        self.client, self.model, self.fast = client, model, fast
+        self.fallback_model = fallback_model if fallback_model != model else None
+        self.switched = False
+
+    def generate(self, contents, system_instruction):
+        primary = self.fallback_model if self.switched else self.model
+        try:
+            return self._with_retry(primary, contents, system_instruction)
+        except Exception as e:
+            # 429(한도)는 모델을 바꾸지 않고 사용자에게 알립니다.
+            if not self.fallback_model or not _is_transient(e) or getattr(e, "code", None) == 429:
+                raise
+            self.switched = True
+            return self._with_retry(self.fallback_model, contents, system_instruction)
+
+    def _with_retry(self, model, contents, system_instruction):
+        thinking = thinking_config(model) if self.fast else None
+        waits = list(RETRY_WAITS)
+        while True:
+            try:
+                return self.client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        response_mime_type="application/json",
+                        response_schema=BatchResult,
+                        max_output_tokens=16384,
+                        thinking_config=thinking,
+                        http_options=types.HttpOptions(
+                            timeout=REQUEST_TIMEOUT_MS,
+                            retry_options=types.HttpRetryOptions(attempts=1),  # 재시도는 여기서 관리
+                        ),
+                    ),
+                )
+            except Exception as e:
+                if thinking and getattr(e, "code", None) == 400 and "thinking" in str(e).lower():
+                    thinking = None  # 이 설정을 지원하지 않는 모델
+                    continue
+                # 시간 초과는 같은 모델에 다시 보내지 않습니다 (대기가 몇 배로 늘어남).
+                if not waits or not _is_transient(e) or _is_network_error(e, ("TimeoutException",)):
+                    raise
+                time.sleep(waits.pop(0))
+
+
+def _call_once(caller, system_instruction, tone, paragraphs) -> BatchResult:
     payload = json.dumps(paragraphs, ensure_ascii=False)
     contents = (
         f"타겟 스타일: {tone}\n\n"
         f"아래 <paragraphs> 안의 JSON 배열({len(paragraphs)}개 단락)을 규칙에 따라 교정하십시오.\n"
         f"<paragraphs>\n{payload}\n</paragraphs>"
     )
-    response = client.models.generate_content(
-        model=model,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            response_mime_type="application/json",
-            response_schema=BatchResult,
-            max_output_tokens=16384,
-        ),
-    )
+    response = caller.generate(contents, system_instruction)
 
     candidates = response.candidates or []
     if candidates and candidates[0].finish_reason == types.FinishReason.MAX_TOKENS:
@@ -276,14 +347,14 @@ def _call_once(client, model, system_instruction, tone, paragraphs) -> BatchResu
     return parsed
 
 
-def _rewrite_batch(client, model, system_instruction, tone, paragraphs, warnings, attempts=2):
+def _rewrite_batch(caller, system_instruction, tone, paragraphs, warnings, attempts=2):
     """한 묶음을 교정합니다. 형식 오류가 반복되면 절반으로 쪼개 재시도하고,
     단락 하나까지 실패하면 그 단락은 원문을 유지하고 경고를 남깁니다.
     (인증/쿼터/모델 없음 같은 API 오류는 삼키지 않고 그대로 올립니다.)"""
     last_error = None
     for _ in range(attempts):
         try:
-            result = _call_once(client, model, system_instruction, tone, paragraphs)
+            result = _call_once(caller, system_instruction, tone, paragraphs)
             return result.paragraphs, [p.model_dump() for p in result.detected_patterns]
         except FormatError as e:
             last_error = e
@@ -293,8 +364,8 @@ def _rewrite_batch(client, model, system_instruction, tone, paragraphs, warnings
         return list(paragraphs), []
 
     mid = len(paragraphs) // 2
-    left, lp = _rewrite_batch(client, model, system_instruction, tone, paragraphs[:mid], warnings, attempts)
-    right, rp = _rewrite_batch(client, model, system_instruction, tone, paragraphs[mid:], warnings, attempts)
+    left, lp = _rewrite_batch(caller, system_instruction, tone, paragraphs[:mid], warnings, attempts)
+    right, rp = _rewrite_batch(caller, system_instruction, tone, paragraphs[mid:], warnings, attempts)
     return left + right, lp + rp
 
 
@@ -326,6 +397,8 @@ def rewrite_document(
     tone: str,
     mode: str = MODE_LINE,
     max_chars: int = 3000,
+    fallback_model: str | None = None,
+    fast: bool = True,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> RewriteResult:
     doc = parse_document(text, mode)
@@ -338,17 +411,35 @@ def rewrite_document(
     patterns: list[dict] = []
     rewritten: list[str] = []
 
+    caller = Caller(client, model, fallback_model, fast)
     batches = make_batches(originals, max_chars=max_chars)
-    for n, batch in enumerate(batches, start=1):
-        if on_progress:
-            on_progress(n - 1, len(batches))
-        outs, pats = _rewrite_batch(
-            client, model, system_instruction, tone, [originals[i] for i in batch], warnings
-        )
+    done: list = [None] * len(batches)
+    if on_progress:
+        on_progress(0, len(batches))
+    pool = ThreadPoolExecutor(max_workers=PARALLEL)
+    try:
+        futures = {}
+        for n, batch in enumerate(batches):
+            batch_warnings: list[str] = []
+            future = pool.submit(
+                _rewrite_batch, caller, system_instruction, tone,
+                [originals[i] for i in batch], batch_warnings,
+            )
+            futures[future] = (n, batch_warnings)
+        # 진행률 콜백(화면 갱신)은 호출한 스레드에서만 실행합니다.
+        for count, future in enumerate(as_completed(futures), start=1):
+            n, batch_warnings = futures[future]
+            done[n] = (*future.result(), batch_warnings)
+            if on_progress:
+                on_progress(count, len(batches))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)  # 오류가 나면 남은 묶음은 보내지 않음
+    for outs, pats, batch_warnings in done:
         rewritten.extend(o.strip() for o in outs)
         patterns.extend(pats)
-    if on_progress:
-        on_progress(len(batches), len(batches))
+        warnings.extend(batch_warnings)
+    if caller.switched:
+        warnings.append(f"{model} 응답이 불안정해 {fallback_model} 모델로 바꿔 처리했습니다.")
 
     results = [
         ParagraphResult(
@@ -385,7 +476,7 @@ def rewrite_document(
         paragraphs=results,
         patterns=patterns,
         warnings=warnings,
-        model=model,
+        model=fallback_model if caller.switched else model,
         max_change=max_change,
     )
 
@@ -406,6 +497,9 @@ def explain_error(e: Exception) -> str:
         if code == 429:
             return "요청 한도를 초과했습니다. 잠시 후 다시 시도하거나 더 가벼운 모델을 선택해 주세요."
         if code and code >= 500:
-            return "Google 서버에서 일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+            return (f"Google 서버 오류({code})가 재시도 후에도 계속됩니다. "
+                    "잠시 후 다시 시도하거나 다른 모델을 선택해 주세요.")
         return f"API 오류({code}): {detail}"
+    if _is_network_error(e, ("TimeoutException",)):
+        return "응답이 너무 오래 걸려 중단했습니다. flash-lite 모델을 선택하거나 글을 나눠서 시도해 주세요."
     return f"작동 중 오류가 발생했습니다: {e}"
